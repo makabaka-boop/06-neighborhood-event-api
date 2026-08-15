@@ -14,16 +14,17 @@ docker run --rm -p 8111:8111 -v event-data:/data event-api:local
 ## 签到码迭代说明
 
 - 运营人员可为**未归档**活动生成短期有效签到码，保存：短码、生成时间、过期时间、启用状态、使用次数（`max_uses=0` 表示不限次）。
-- 同一活动同时只允许一个**启用中**的签到码；如需更换须先停用旧码。
+- 同一活动同时只允许一个**可用**签到码；生成新码时会自动停用已过期或已用尽的旧码。
 - 签到支持两种方式：
-  1. 用正式报名记录 `registration_id` 直接签到；
-  2. 用 `checkin_code` + 能唯一定位该活动报名的字段（`resident_id`，或 `name`/`phone` 组合）签到。字段组合必须唯一定位到一条报名，否则返回 `registration_not_unique`。
+  1. 用正式报名记录 `registration_id` 直接签到（旧参数 `target_id` 仍兼容）；
+  2. 用 `checkin_code` + `registration_id` 签到。姓名、手机号和联系方式不参与报名匹配。
 - 同一报名只能签到一次，重复签到统一返回 `already_checked_in`。
 - 生成、停用、使用码均写审计日志；关键写操作在单个事务（`BEGIN IMMEDIATE`）内完成，并以 `idx_checkins_reg` 唯一索引与 `idx_checkin_codes_event_enabled` 部分唯一索引作为并发兜底，防止并发重复签到 / 超用。
-- 活动归档后不能生成签到码（返回 `event_archived`）。
-- 活动详情增加当前签到码状态（`checkin_code`）与已签到人数（`checked_in_count`）。
-- 报名名单（`/api/registrations`）支持 `pending=0/1`（是否已签到）与 `has_available_code=0/1`（活动是否持有可用签到码）筛选，并返回每条报名的 `checked_in` 与 `event_has_available_code` 标记。
-- 迁移幂等（`CREATE TABLE IF NOT EXISTS` / `CREATE UNIQUE INDEX IF NOT EXISTS`）；时间统一使用 RFC3339 UTC，过期边界为“有效当且仅当 `now < expires_at` 且未停用且未超用”。
+- 活动归档后不能生成签到码，已有签到码和报名编号也不能继续签到（返回 `event_archived`）。
+- 活动详情增加当前签到码状态（`checkin_code`）与已签到人数（`checked_in_count`），但不返回签到码明文；明文只在专用签到码管理接口返回。
+- 报名名单（`/api/registrations`）支持 `pending=0/1` 与逐报名语义的 `has_available_code=0/1`，并返回 `checked_in`、`has_available_code` 和兼容字段 `event_has_available_code`。
+- 有效期、使用次数和列表筛选参数会严格校验；错误类型或越界值返回 400，不会静默使用默认值。
+- 签到码和签到记录通过外键、数据库触发器关联活动与报名；旧数据库会幂等升级并清理孤立行。时间统一使用 RFC3339 UTC，过期边界为“有效当且仅当 `now < expires_at` 且未停用且未超用”。
 
 ## 示例
 
@@ -74,9 +75,11 @@ curl http://localhost:8111/api/checkin_codes/1
 # 方式一：用正式报名记录 ID 签到
 curl -X POST http://localhost:8111/api/actions/checkin -H 'Content-Type: application/json' -d '{"actor":"volunteer","registration_id":1}'
 
-# 方式二：用签到码 + 能唯一定位报名的字段签到
-curl -X POST http://localhost:8111/api/actions/checkin -H 'Content-Type: application/json' -d '{"actor":"volunteer","checkin_code":"AB3K9Q","resident_id":1}'
-curl -X POST http://localhost:8111/api/actions/checkin -H 'Content-Type: application/json' -d '{"actor":"volunteer","checkin_code":"AB3K9Q","name":"张三","phone":"13800000001"}'
+# 方式二：用签到码 + 正式报名记录 ID 签到
+curl -X POST http://localhost:8111/api/actions/checkin -H 'Content-Type: application/json' -d '{"actor":"volunteer","checkin_code":"AB3K9Q","registration_id":1}'
+
+# 旧客户端仍可使用 target_id
+curl -X POST http://localhost:8111/api/actions/checkin -H 'Content-Type: application/json' -d '{"actor":"volunteer","target_id":1}'
 
 # 签到记录列表 / 详情（GET，只读）
 curl 'http://localhost:8111/api/checkins?event_id=1'
@@ -100,8 +103,9 @@ curl -X DELETE 'http://localhost:8111/api/events/1?actor=admin'
 | `created` / `done` / `checked_in` / `disabled` / `archived` / `updated` / `ok` | 成功 |
 | `validation_failed` | 参数缺失 / 不合法（详见 `errors`） |
 | `event_not_found` / `registration_not_found` / `code_not_found` / `no_active_code` / `not_found` | 资源不存在 |
-| `event_archived` | 活动已归档，不能生成签到码 |
+| `event_archived` | 活动已归档，不能生成签到码或签到 |
 | `active_code_exists` | 该活动已有启用中的签到码，需先停用 |
 | `code_disabled` / `code_expired` / `code_exhausted` | 签到码停用 / 过期 / 超用 |
 | `already_checked_in` | 该报名已签到（统一错误） |
-| `registration_not_unique` | 提供的字段在该活动下匹配到多条报名 |
+| `registration_not_active` / `invalid_registration` | 报名已取消或缺少有效活动编号 |
+| `code_event_mismatch` | 签到码与报名不属于同一活动 |

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -125,6 +126,34 @@ func TestGenerateCode(t *testing.T) {
 	}
 }
 
+func TestGenerateReplacesExpiredOrExhaustedCode(t *testing.T) {
+	a := newTestApp(t)
+	ev := createEvent(t, a, "签到码轮换")
+	first := generateCode(t, a, "ops", ev, 30, 1)
+	if _, err := a.db.Exec(`UPDATE checkin_codes SET used_count=max_uses WHERE id=?`, first["id"]); err != nil {
+		t.Fatal(err)
+	}
+	second := generateCode(t, a, "ops", ev, 30, 0)
+	var firstEnabled int
+	if err := a.db.QueryRow(`SELECT enabled FROM checkin_codes WHERE id=?`, first["id"]).Scan(&firstEnabled); err != nil || firstEnabled != 0 {
+		t.Fatalf("exhausted code was not disabled: enabled=%d err=%v", firstEnabled, err)
+	}
+
+	past := time.Now().UTC().Add(-time.Minute).Format(time.RFC3339)
+	if _, err := a.db.Exec(`UPDATE checkin_codes SET expires_at=? WHERE id=?`, past, second["id"]); err != nil {
+		t.Fatal(err)
+	}
+	third := generateCode(t, a, "ops", ev, 30, 0)
+	if third["id"] == second["id"] {
+		t.Fatalf("expected a replacement code, got %v", third)
+	}
+	var enabledCount int
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM checkin_codes WHERE event_id=? AND enabled=1`, ev).Scan(&enabledCount)
+	if enabledCount != 1 {
+		t.Fatalf("expected one enabled replacement, got %d", enabledCount)
+	}
+}
+
 // Generate: parameters clamp and expiry boundary is explicit.
 func TestGenerateCodeParams(t *testing.T) {
 	a := newTestApp(t)
@@ -146,14 +175,22 @@ func TestGenerateCodeParams(t *testing.T) {
 	if msg(out) != "active_code_exists" {
 		t.Fatalf("expected active_code_exists after first, got %v", out)
 	}
-	// negative max_uses normalizes to 0 (unlimited)
+	// Invalid explicit values are rejected instead of silently normalized.
 	st, _ := do(t, a, "POST", "/api/actions/disable_checkin_code", map[string]any{"actor": "ops", "event_id": ev})
 	if st != 200 {
 		t.Fatal("disable failed")
 	}
-	c3 := generateCode(t, a, "ops", ev, 10, -5)
-	if c3["max_uses"].(float64) != 0 {
-		t.Fatalf("negative max_uses want 0, got %v", c3["max_uses"])
+	for _, body := range []map[string]any{
+		{"actor": "ops", "event_id": ev, "ttl_minutes": 0},
+		{"actor": "ops", "event_id": ev, "ttl_minutes": -1},
+		{"actor": "ops", "event_id": ev, "ttl_minutes": "10"},
+		{"actor": "ops", "event_id": ev, "max_uses": -5},
+		{"actor": "ops", "event_id": ev, "max_uses": "1"},
+		{"actor": "ops", "event_id": ev, "max_uses": 1.5},
+	} {
+		if st, _ := do(t, a, "POST", "/api/actions/generate_checkin_code", body); st != 400 {
+			t.Fatalf("invalid generation params should return 400: %v status=%d", body, st)
+		}
 	}
 }
 
@@ -221,7 +258,7 @@ func TestExpiredCode(t *testing.T) {
 	}
 
 	st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{
-		"actor": "ops", "checkin_code": codeID, "resident_id": 1001,
+		"actor": "ops", "checkin_code": codeID, "registration_id": reg,
 	})
 	if st != 409 || msg(out) != "code_expired" {
 		t.Fatalf("expired code want 409 code_expired, got %d %v", st, out)
@@ -235,13 +272,14 @@ func TestExpiredCode(t *testing.T) {
 	if cc["enabled"] != true {
 		t.Fatalf("expired code still enabled=%v", cc["enabled"])
 	}
-	_ = reg
 }
 
 // Archived events cannot generate a code.
 func TestArchivedNoCode(t *testing.T) {
 	a := newTestApp(t)
 	ev := createEvent(t, a, "便民集市")
+	c := generateCode(t, a, "ops", ev, 30, 0)
+	reg := createRegistration(t, a, ev, 1001, "张三", "13800000001")
 	// archive the event
 	st, _ := do(t, a, "DELETE", "/api/events/"+itoa(ev)+"?actor=ops", nil)
 	if st != 200 {
@@ -251,6 +289,15 @@ func TestArchivedNoCode(t *testing.T) {
 	if st != 409 || msg(out) != "event_archived" {
 		t.Fatalf("archived generate want 409 event_archived, got %d %v", st, out)
 	}
+	for _, body := range []map[string]any{
+		{"actor": "ops", "registration_id": reg},
+		{"actor": "ops", "registration_id": reg, "checkin_code": c["code"]},
+	} {
+		st, out = do(t, a, "POST", "/api/actions/checkin", body)
+		if st != 409 || msg(out) != "event_archived" {
+			t.Fatalf("archived checkin want 409 event_archived, got %d %v", st, out)
+		}
+	}
 }
 
 // Two checkin modes: by registration id and by code+fields.
@@ -258,7 +305,7 @@ func TestCheckinBothModes(t *testing.T) {
 	a := newTestApp(t)
 	ev := createEvent(t, a, "亲子运动会")
 	r1 := createRegistration(t, a, ev, 1001, "张三", "13800000001")
-	createRegistration(t, a, ev, 1002, "李四", "13800000002")
+	r2 := createRegistration(t, a, ev, 1002, "李四", "13800000002")
 	c := generateCode(t, a, "ops", ev, 30, 0)
 	code := c["code"].(string)
 
@@ -272,8 +319,8 @@ func TestCheckinBothModes(t *testing.T) {
 		t.Fatalf("mode A attribution wrong: %v", d)
 	}
 
-	// Mode B: by code + resident_id
-	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "volunteer", "checkin_code": code, "resident_id": 1002})
+	// Mode B: by code + the same explicit registration-id semantics.
+	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "volunteer", "checkin_code": code, "registration_id": r2})
 	if st != 200 {
 		t.Fatalf("mode B want 200, got %d %v", st, out)
 	}
@@ -285,11 +332,11 @@ func TestCheckinBothModes(t *testing.T) {
 		t.Fatalf("mode B should record checkin_code_id: %v", d)
 	}
 
-	// Mode B: by code + name+phone
-	createRegistration(t, a, ev, 1003, "王五", "13800000003")
-	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "volunteer", "checkin_code": code, "name": "王五", "phone": "13800000003"})
-	if st != 200 {
-		t.Fatalf("mode B by name want 200, got %d %v", st, out)
+	// Legacy target_id remains supported without relying on contact fields.
+	r3 := createRegistration(t, a, ev, 1003, "王五", "13800000003")
+	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "volunteer", "target_id": r3})
+	if st != 200 || int(out["data"].(map[string]any)["registration_id"].(float64)) != r3 {
+		t.Fatalf("legacy target_id want 200, got %d %v", st, out)
 	}
 }
 
@@ -312,7 +359,7 @@ func TestCheckinDuplicate(t *testing.T) {
 		t.Fatalf("dup by id want 409 already_checked_in, got %d %v", st, out)
 	}
 	// duplicate by code+fields -> same unified error
-	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "resident_id": 1001})
+	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "registration_id": r1})
 	if st != 409 || msg(out) != "already_checked_in" {
 		t.Fatalf("dup by code want 409 already_checked_in, got %d %v", st, out)
 	}
@@ -322,8 +369,8 @@ func TestCheckinDuplicate(t *testing.T) {
 func TestCheckinErrorAttribution(t *testing.T) {
 	a := newTestApp(t)
 	ev := createEvent(t, a, "亲子运动会")
-	createRegistration(t, a, ev, 1001, "张三", "13800000001")
-	createRegistration(t, a, ev, 1002, "张三", "13800000002") // same name, different phone
+	r1 := createRegistration(t, a, ev, 1001, "张三", "13800000001")
+	createRegistration(t, a, ev, 1002, "张三", "13800000002") // same name is no longer ambiguous
 	c := generateCode(t, a, "ops", ev, 30, 1)               // max_uses=1
 	code := c["code"].(string)
 
@@ -336,10 +383,10 @@ func TestCheckinErrorAttribution(t *testing.T) {
 		{"no actor", map[string]any{"registration_id": 1}, 400, "validation_failed"},
 		{"no target", map[string]any{"actor": "v"}, 400, "validation_failed"},
 		{"unknown registration", map[string]any{"actor": "v", "registration_id": 999999}, 404, "registration_not_found"},
-		{"unknown code", map[string]any{"actor": "v", "checkin_code": "NOPE00", "resident_id": 1001}, 404, "code_not_found"},
+		{"unknown code", map[string]any{"actor": "v", "checkin_code": "NOPE00", "registration_id": r1}, 404, "code_not_found"},
 		{"code no identifying fields", map[string]any{"actor": "v", "checkin_code": code}, 400, "validation_failed"},
-		{"code + unknown registration", map[string]any{"actor": "v", "checkin_code": code, "resident_id": 9999}, 404, "registration_not_found"},
-		{"code + ambiguous name", map[string]any{"actor": "v", "checkin_code": code, "name": "张三"}, 409, "registration_not_unique"},
+		{"code + unknown registration", map[string]any{"actor": "v", "checkin_code": code, "registration_id": 9999}, 404, "registration_not_found"},
+		{"code + contact fields only", map[string]any{"actor": "v", "checkin_code": code, "name": "张三", "phone": "13800000001"}, 400, "validation_failed"},
 	}
 	for _, c := range cases {
 		st, out := do(t, a, "POST", "/api/actions/checkin", c.body)
@@ -350,12 +397,12 @@ func TestCheckinErrorAttribution(t *testing.T) {
 
 	// code exhausted (max_uses=1): first use succeeds, second by a different reg fails exhausted.
 	r3 := createRegistration(t, a, ev, 1003, "赵六", "13800000003")
-	st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "resident_id": 1003})
+	st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "registration_id": r3})
 	if st != 200 {
 		t.Fatalf("first code use want 200, got %d %v", st, out)
 	}
 	_ = r3
-	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "resident_id": 1001})
+	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "registration_id": r1})
 	if st != 409 || msg(out) != "code_exhausted" {
 		t.Fatalf("exhausted want 409 code_exhausted, got %d %v", st, out)
 	}
@@ -366,11 +413,35 @@ func TestCheckinErrorAttribution(t *testing.T) {
 		t.Fatal("disable failed")
 	}
 	r4 := createRegistration(t, a, ev, 1004, "钱七", "13800000004")
-	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "resident_id": 1004})
+	st, out = do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "registration_id": r4})
 	if st != 409 || msg(out) != "code_disabled" {
 		t.Fatalf("disabled want 409 code_disabled, got %d %v", st, out)
 	}
 	_ = r4
+}
+
+func TestCheckinValidatesRegistrationAndCodeEvent(t *testing.T) {
+	a := newTestApp(t)
+	ev1 := createEvent(t, a, "活动一")
+	ev2 := createEvent(t, a, "活动二")
+	code := generateCode(t, a, "ops", ev1, 30, 0)["code"].(string)
+	cancelled := createRegistration(t, a, ev1, 1001, "已取消", "13800000001")
+	if _, err := a.db.Exec(`UPDATE records SET status='cancelled' WHERE id=?`, cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "registration_id": cancelled}); st != 409 || msg(out) != "registration_not_active" {
+		t.Fatalf("cancelled registration: %d %v", st, out)
+	}
+
+	missingEvent := createRegistration(t, a, 0, 1002, "异常报名", "13800000002")
+	if st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "registration_id": missingEvent}); st != 409 || msg(out) != "invalid_registration" {
+		t.Fatalf("missing event_id: %d %v", st, out)
+	}
+
+	otherEventRegistration := createRegistration(t, a, ev2, 1003, "跨活动", "13800000003")
+	if st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "registration_id": otherEventRegistration, "checkin_code": code}); st != 409 || msg(out) != "code_event_mismatch" {
+		t.Fatalf("code/event mismatch: %d %v", st, out)
+	}
 }
 
 // Event detail shows current checkin code status and checked-in count.
@@ -390,9 +461,10 @@ func TestEventDetail(t *testing.T) {
 	_, d = do(t, a, "GET", "/api/events/"+itoa(ev), nil)
 	data = d["data"].(map[string]any)
 	cc := data["checkin_code"].(map[string]any)
-	if cc["code"] != c["code"] || cc["available"] != true {
+	if _, exposed := cc["code"]; exposed || cc["available"] != true {
 		t.Fatalf("code status wrong: %v", cc)
 	}
+	_ = c
 
 	// one checkin -> count 1
 	do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "registration_id": int(c2id(t, a, ev, 1001))})
@@ -442,14 +514,14 @@ func TestPendingRosterFilter(t *testing.T) {
 		t.Fatalf("pending roster wrong: %v", ids)
 	}
 
-	// has_available_code=1 -> only registrations of ev (r1,r2); r3 excluded (ev2 has no code)
+	// has_available_code=1 is per registration: checked-in r1 no longer holds it.
 	_, out = do(t, a, "GET", "/api/registrations?has_available_code=1&size=100", nil)
 	items = out["data"].(map[string]any)["items"].([]any)
 	got := map[int]bool{}
 	for _, it := range items {
 		got[int(it.(map[string]any)["id"].(float64))] = true
 	}
-	if got[r3] || !got[r1] || !got[r2] {
+	if got[r3] || got[r1] || !got[r2] {
 		t.Fatalf("has_available_code=1 wrong: %v", got)
 	}
 	// ev2 registrations: r3 should report event_has_available_code=false
@@ -458,20 +530,21 @@ func TestPendingRosterFilter(t *testing.T) {
 			if it.(map[string]any)["checked_in"] != false {
 				t.Fatal("r2 should be not checked in")
 			}
-			if it.(map[string]any)["event_has_available_code"] != true {
-				t.Fatal("r2 event should have available code")
+			if it.(map[string]any)["has_available_code"] != true {
+				t.Fatal("r2 should hold an available code")
 			}
 		}
 	}
-	// has_available_code=0 -> only r3 (ev2 no code)
+	// has_available_code=0 -> checked-in r1 plus r3 whose event has no code.
 	_, out = do(t, a, "GET", "/api/registrations?has_available_code=0&size=100", nil)
 	items = out["data"].(map[string]any)["items"].([]any)
 	for _, it := range items {
-		if int(it.(map[string]any)["id"].(float64)) != r3 {
-			t.Fatalf("has_available_code=0 should only return r3, got %v", it)
+		id := int(it.(map[string]any)["id"].(float64))
+		if id != r1 && id != r3 {
+			t.Fatalf("has_available_code=0 should return r1/r3, got %v", it)
 		}
-		if it.(map[string]any)["event_has_available_code"] != false {
-			t.Fatal("r3 event should not have available code")
+		if it.(map[string]any)["has_available_code"] != false {
+			t.Fatal("returned registration should not hold an available code")
 		}
 	}
 }
@@ -486,7 +559,7 @@ func TestAuditLogged(t *testing.T) {
 	r1 := createRegistration(t, a, ev, 1001, "张三", "13800000001")
 
 	// checkin by code triggers: use_checkin_code + checkin audits
-	st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "volunteer", "checkin_code": code, "resident_id": 1001})
+	st, out := do(t, a, "POST", "/api/actions/checkin", map[string]any{"actor": "volunteer", "checkin_code": code, "registration_id": r1})
 	if st != 200 {
 		t.Fatalf("checkin want 200, got %d %v", st, out)
 	}
@@ -583,8 +656,8 @@ func TestConcurrentCheckinDedup(t *testing.T) {
 func TestConcurrentCodeNoOveruse(t *testing.T) {
 	a := newTestApp(t)
 	ev := createEvent(t, a, "亲子运动会")
-	createRegistration(t, a, ev, 1001, "张三", "13800000001")
-	createRegistration(t, a, ev, 1002, "李四", "13800000002")
+	r1 := createRegistration(t, a, ev, 1001, "张三", "13800000001")
+	r2 := createRegistration(t, a, ev, 1002, "李四", "13800000002")
 	c := generateCode(t, a, "ops", ev, 30, 1) // max_uses = 1
 	code := c["code"].(string)
 
@@ -592,10 +665,10 @@ func TestConcurrentCodeNoOveruse(t *testing.T) {
 	var ok, exhausted int
 	var mu sync.Mutex
 	wg.Add(2)
-	for _, rid := range []int{1001, 1002} {
-		go func(residentID int) {
+	for _, regID := range []int{r1, r2} {
+		go func(registrationID int) {
 			defer wg.Done()
-			st, out := doConcurrent(a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "resident_id": residentID})
+			st, out := doConcurrent(a, "POST", "/api/actions/checkin", map[string]any{"actor": "v", "checkin_code": code, "registration_id": registrationID})
 			mu.Lock()
 			defer mu.Unlock()
 			switch {
@@ -604,7 +677,7 @@ func TestConcurrentCodeNoOveruse(t *testing.T) {
 			case st == 409 && msg(out) == "code_exhausted":
 				exhausted++
 			}
-		}(rid)
+		}(regID)
 	}
 	wg.Wait()
 	if ok != 1 || exhausted != 1 {
@@ -656,6 +729,91 @@ func TestCodeAndCheckinResources(t *testing.T) {
 	_, out = do(t, a, "GET", "/api/checkins/"+itoa(int(chkID)), nil)
 	if out["data"].(map[string]any)["registration_id"].(float64) != float64(r1) {
 		t.Fatalf("checkin detail wrong: %v", out)
+	}
+}
+
+func TestListFilterValidation(t *testing.T) {
+	a := newTestApp(t)
+	cases := []string{
+		"/api/registrations?event_id=bad",
+		"/api/registrations?pending=2",
+		"/api/registrations?has_available_code=maybe",
+		"/api/checkin_codes?event_id=0",
+		"/api/checkin_codes?enabled=maybe",
+		"/api/checkins?event_id=-1",
+		"/api/checkins?registration_id=bad",
+	}
+	for _, path := range cases {
+		if st, _ := do(t, a, "GET", path, nil); st != 400 {
+			t.Fatalf("invalid filter %s returned %d", path, st)
+		}
+	}
+}
+
+func TestCheckinDatabaseConstraints(t *testing.T) {
+	a := newTestApp(t)
+	ev := createEvent(t, a, "约束测试")
+	reg := createRegistration(t, a, ev, 1001, "张三", "13800000001")
+	code := generateCode(t, a, "ops", ev, 30, 0)
+	expires := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
+
+	if n, err := foreignKeyCount(a.db, "checkin_codes"); err != nil || n < 1 {
+		t.Fatalf("checkin_codes foreign keys=%d err=%v", n, err)
+	}
+	if n, err := foreignKeyCount(a.db, "checkins"); err != nil || n < 3 {
+		t.Fatalf("checkins foreign keys=%d err=%v", n, err)
+	}
+	if _, err := a.db.Exec(`INSERT INTO checkin_codes(event_id,code,expires_at,created_by) VALUES(999999,'ORPHAN',?,'test')`, expires); err == nil {
+		t.Fatal("orphan check-in code insert unexpectedly succeeded")
+	}
+	if _, err := a.db.Exec(`INSERT INTO checkin_codes(event_id,code,expires_at,created_by) VALUES(?,'WRONGK',?,'test')`, reg, expires); err == nil {
+		t.Fatal("non-event check-in code insert unexpectedly succeeded")
+	}
+	if _, err := a.db.Exec(`INSERT INTO checkins(event_id,registration_id,source,operator) VALUES(?,999999,'registration_id','test')`, ev); err == nil {
+		t.Fatal("orphan check-in insert unexpectedly succeeded")
+	}
+	other := createEvent(t, a, "其他活动")
+	if _, err := a.db.Exec(`INSERT INTO checkins(event_id,registration_id,source,checkin_code_id,operator) VALUES(?,?,'code',?,'test')`, other, reg, code["id"]); err == nil {
+		t.Fatal("cross-event check-in insert unexpectedly succeeded")
+	}
+}
+
+func TestCheckinForeignKeyMigration(t *testing.T) {
+	dbPath := t.TempDir() + "/legacy.db"
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := []string{
+		`CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',payload TEXT NOT NULL DEFAULT '{}',deleted_at TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE checkin_codes(id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER NOT NULL,code TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,max_uses INTEGER NOT NULL DEFAULT 0,used_count INTEGER NOT NULL DEFAULT 0,expires_at TEXT NOT NULL,created_by TEXT NOT NULL DEFAULT 'system',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`CREATE TABLE checkins(id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER NOT NULL,registration_id INTEGER NOT NULL,source TEXT NOT NULL,checkin_code_id INTEGER,operator TEXT NOT NULL DEFAULT 'system',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
+		`INSERT INTO records(id,kind,name,status,payload) VALUES(1,'events','活动','active','{}'),(2,'registrations','报名','active','{"event_id":1}')`,
+		`INSERT INTO checkin_codes(id,event_id,code,expires_at,created_by) VALUES(1,1,'VALID1','2099-01-01T00:00:00Z','test'),(2,999,'ORPHAN','2099-01-01T00:00:00Z','test')`,
+		`INSERT INTO checkins(id,event_id,registration_id,source,checkin_code_id,operator) VALUES(1,1,2,'code',1,'test'),(2,1,999,'registration_id',NULL,'test')`,
+	}
+	for _, stmt := range legacy {
+		if _, err = db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("DB_PATH", dbPath)
+	a, err := newApp()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.db.Close()
+	if err = a.migrate(); err != nil {
+		t.Fatalf("idempotent migration failed: %v", err)
+	}
+	var codes, checkins int
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM checkin_codes`).Scan(&codes)
+	_ = a.db.QueryRow(`SELECT COUNT(*) FROM checkins`).Scan(&checkins)
+	if codes != 1 || checkins != 1 {
+		t.Fatalf("legacy orphan cleanup failed: codes=%d checkins=%d", codes, checkins)
 	}
 }
 
