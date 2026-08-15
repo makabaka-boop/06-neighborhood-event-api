@@ -20,19 +20,21 @@ curl http://localhost:8111/health
 curl -X POST http://localhost:8111/api/events -H 'Content-Type: application/json' -d '{"name":"周六跳蚤市集","actor":"admin","payload":{"capacity":30}}'
 curl 'http://localhost:8111/api/events?page=1&size=10&q=跳蚤&sort=name'
 
-# 正式报名（名额不足时返回 event_full）
+# 正式报名（候补队列非空时必须先转正队首）
 curl -X POST http://localhost:8111/api/actions/register -H 'Content-Type: application/json' -d '{"actor":"ops","event_id":1,"resident_id":1,"contact":"13800000001","note":"报名"}'
+# 报名资源与动作接口使用同一 registrations 表
+curl 'http://localhost:8111/api/registrations?event_id=1&status=active&page=1&size=10'
 # 取消正式报名，释放名额并返回该活动候补人数
 curl -X POST http://localhost:8111/api/actions/cancel_registration -H 'Content-Type: application/json' -d '{"actor":"ops","target_id":1}'
 
-# 提交候补申请（同一居民同一活动仅允许一条有效候补；已归档居民不可候补）
+# 提交候补申请（仅满员时允许，且已正式报名居民不可候补）
 curl -X POST http://localhost:8111/api/actions/waitlist -H 'Content-Type: application/json' -d '{"actor":"ops","event_id":1,"resident_id":2,"contact":"13800000002","note":"想参加"}'
-# 将候补记录转为正式报名（需有剩余名额，同步写入操作日志）
+# 将队首候补转为正式报名（需有剩余名额，同步写入操作日志）
 curl -X POST http://localhost:8111/api/actions/promote_waitlist -H 'Content-Type: application/json' -d '{"actor":"ops","target_id":1}'
 # 取消候补
 curl -X POST http://localhost:8111/api/actions/cancel_waitlist -H 'Content-Type: application/json' -d '{"actor":"ops","target_id":1}'
 
-# 候补列表：按活动、居民姓名(q)、状态、申请时间分页查询
+# 候补列表：按活动、居民姓名(q)、状态、申请日期分页查询，data 含 total
 curl 'http://localhost:8111/api/waitlists?event_id=1&status=waiting&q=张&page=1&size=10&from=2026-08-15&to=2026-08-16'
 curl http://localhost:8111/api/waitlists/1
 
