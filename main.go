@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -70,26 +71,162 @@ func (a *app) migrate() error {
 	stmts := []string{
 		`CREATE TABLE IF NOT EXISTS records(id INTEGER PRIMARY KEY AUTOINCREMENT,kind TEXT NOT NULL,name TEXT NOT NULL,status TEXT NOT NULL DEFAULT 'active',payload TEXT NOT NULL DEFAULT '{}',deleted_at TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
 		`CREATE TABLE IF NOT EXISTS audit_logs(id INTEGER PRIMARY KEY AUTOINCREMENT,actor TEXT NOT NULL,action TEXT NOT NULL,kind TEXT,target_id INTEGER,note TEXT,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
-		// checkin codes: one short-term code per event. enabled=1 rows are the
-		// "current" code; the partial unique index keeps at most one enabled per
-		// event, code is globally unique so a code unambiguously maps to an event.
-		`CREATE TABLE IF NOT EXISTS checkin_codes(id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER NOT NULL,code TEXT NOT NULL,enabled INTEGER NOT NULL DEFAULT 1,max_uses INTEGER NOT NULL DEFAULT 0,used_count INTEGER NOT NULL DEFAULT 0,expires_at TEXT NOT NULL,created_by TEXT NOT NULL DEFAULT 'system',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_checkin_codes_event_enabled ON checkin_codes(event_id) WHERE enabled=1`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_checkin_codes_code ON checkin_codes(code)`,
-		// checkins: one per registration. The partial unique index on
-		// registration_id is the last-line guard against concurrent duplicates.
-		`CREATE TABLE IF NOT EXISTS checkins(id INTEGER PRIMARY KEY AUTOINCREMENT,event_id INTEGER NOT NULL,registration_id INTEGER NOT NULL,source TEXT NOT NULL,checkin_code_id INTEGER,operator TEXT NOT NULL DEFAULT 'system',created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)`,
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_checkins_reg ON checkins(registration_id)`,
 	}
 	for _, s := range stmts {
 		if _, err := a.db.Exec(s); err != nil {
 			return err
 		}
 	}
+	if err := a.ensureCheckinSchema(); err != nil {
+		return err
+	}
 	for _, n := range seeds {
 		_, _ = a.db.Exec(`INSERT INTO records(kind,name,status,payload) SELECT ?,?,'active','{}' WHERE NOT EXISTS(SELECT 1 FROM records WHERE kind=? AND name=? AND deleted_at IS NULL)`, seedKind, n, seedKind, n)
 	}
 	return nil
+}
+
+const checkinCodesSchema = `CREATE TABLE checkin_codes(
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	event_id INTEGER NOT NULL REFERENCES records(id) ON DELETE RESTRICT,
+	code TEXT NOT NULL,
+	enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+	max_uses INTEGER NOT NULL DEFAULT 0 CHECK(max_uses>=0),
+	used_count INTEGER NOT NULL DEFAULT 0 CHECK(used_count>=0),
+	expires_at TEXT NOT NULL,
+	created_by TEXT NOT NULL,
+	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+)`
+
+const checkinsSchema = `CREATE TABLE checkins(
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	event_id INTEGER NOT NULL REFERENCES records(id) ON DELETE RESTRICT,
+	registration_id INTEGER NOT NULL REFERENCES records(id) ON DELETE RESTRICT,
+	source TEXT NOT NULL CHECK(source IN ('registration_id','code')),
+	checkin_code_id INTEGER REFERENCES checkin_codes(id) ON DELETE RESTRICT,
+	operator TEXT NOT NULL,
+	created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+	CHECK((source='registration_id' AND checkin_code_id IS NULL) OR (source='code' AND checkin_code_id IS NOT NULL))
+)`
+
+func (a *app) ensureCheckinSchema() error {
+	codesExist, err := a.tableExists("checkin_codes")
+	if err != nil {
+		return err
+	}
+	checkinsExist, err := a.tableExists("checkins")
+	if err != nil {
+		return err
+	}
+	codeFKs, err := a.foreignKeyCount("checkin_codes")
+	if err != nil {
+		return err
+	}
+	checkinFKs, err := a.foreignKeyCount("checkins")
+	if err != nil {
+		return err
+	}
+	if !codesExist || !checkinsExist || codeFKs == 0 || checkinFKs < 3 {
+		if _, err := a.db.Exec(`PRAGMA foreign_keys=OFF`); err != nil {
+			return err
+		}
+		tx, err := a.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if checkinsExist {
+			if _, err = tx.Exec(`ALTER TABLE checkins RENAME TO checkins_legacy`); err != nil {
+				return err
+			}
+		}
+		if codesExist {
+			if _, err = tx.Exec(`ALTER TABLE checkin_codes RENAME TO checkin_codes_legacy`); err != nil {
+				return err
+			}
+		}
+		if _, err = tx.Exec(checkinCodesSchema); err != nil {
+			return err
+		}
+		if _, err = tx.Exec(checkinsSchema); err != nil {
+			return err
+		}
+		if codesExist {
+			_, err = tx.Exec(`INSERT INTO checkin_codes(id,event_id,code,enabled,max_uses,used_count,expires_at,created_by,created_at)
+				SELECT c.id,c.event_id,c.code,CASE WHEN c.enabled=1 THEN 1 ELSE 0 END,CASE WHEN c.max_uses<0 THEN 0 ELSE c.max_uses END,CASE WHEN c.used_count<0 THEN 0 ELSE c.used_count END,c.expires_at,COALESCE(NULLIF(c.created_by,''),'legacy'),c.created_at
+				FROM checkin_codes_legacy c JOIN records e ON e.id=c.event_id AND e.kind='events'`)
+			if err != nil {
+				return err
+			}
+		}
+		if checkinsExist {
+			_, err = tx.Exec(`INSERT OR IGNORE INTO checkins(id,event_id,registration_id,source,checkin_code_id,operator,created_at)
+				SELECT c.id,c.event_id,c.registration_id,CASE WHEN c.source='code' THEN 'code' ELSE 'registration_id' END,c.checkin_code_id,COALESCE(NULLIF(c.operator,''),'legacy'),c.created_at
+				FROM checkins_legacy c
+				JOIN records e ON e.id=c.event_id AND e.kind='events'
+				JOIN records r ON r.id=c.registration_id AND r.kind='registrations'
+				LEFT JOIN checkin_codes cc ON cc.id=c.checkin_code_id
+				WHERE json_type(r.payload,'$.event_id')='integer' AND json_extract(r.payload,'$.event_id')=c.event_id AND (c.checkin_code_id IS NULL OR (cc.id IS NOT NULL AND cc.event_id=c.event_id))`)
+			if err != nil {
+				return err
+			}
+			if _, err = tx.Exec(`DROP TABLE checkins_legacy`); err != nil {
+				return err
+			}
+		}
+		if codesExist {
+			if _, err = tx.Exec(`DROP TABLE checkin_codes_legacy`); err != nil {
+				return err
+			}
+		}
+		if err = tx.Commit(); err != nil {
+			return err
+		}
+		if _, err = a.db.Exec(`PRAGMA foreign_keys=ON`); err != nil {
+			return err
+		}
+	}
+	for _, statement := range []string{
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_checkin_codes_event_enabled ON checkin_codes(event_id) WHERE enabled=1`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_checkin_codes_code ON checkin_codes(code)`,
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_checkins_reg ON checkins(registration_id)`,
+		`CREATE TRIGGER IF NOT EXISTS trg_checkin_codes_event_insert BEFORE INSERT ON checkin_codes BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM records WHERE id=NEW.event_id AND kind='events' AND status='active' AND deleted_at IS NULL) THEN RAISE(ABORT,'invalid event reference') END; END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_checkin_codes_event_update BEFORE UPDATE OF event_id ON checkin_codes BEGIN SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM records WHERE id=NEW.event_id AND kind='events' AND status='active' AND deleted_at IS NULL) THEN RAISE(ABORT,'invalid event reference') END; END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_checkins_relations_insert BEFORE INSERT ON checkins BEGIN
+			SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM records WHERE id=NEW.event_id AND kind='events' AND status='active' AND deleted_at IS NULL) THEN RAISE(ABORT,'invalid event reference') END;
+			SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM records WHERE id=NEW.registration_id AND kind='registrations' AND status='active' AND deleted_at IS NULL AND json_type(payload,'$.event_id')='integer' AND json_extract(payload,'$.event_id')=NEW.event_id) THEN RAISE(ABORT,'invalid registration reference') END;
+			SELECT CASE WHEN NEW.checkin_code_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM checkin_codes WHERE id=NEW.checkin_code_id AND event_id=NEW.event_id) THEN RAISE(ABORT,'invalid checkin code reference') END;
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS trg_checkins_relations_update BEFORE UPDATE OF event_id,registration_id,checkin_code_id ON checkins BEGIN
+			SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM records WHERE id=NEW.event_id AND kind='events' AND status='active' AND deleted_at IS NULL) THEN RAISE(ABORT,'invalid event reference') END;
+			SELECT CASE WHEN NOT EXISTS(SELECT 1 FROM records WHERE id=NEW.registration_id AND kind='registrations' AND status='active' AND deleted_at IS NULL AND json_type(payload,'$.event_id')='integer' AND json_extract(payload,'$.event_id')=NEW.event_id) THEN RAISE(ABORT,'invalid registration reference') END;
+			SELECT CASE WHEN NEW.checkin_code_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM checkin_codes WHERE id=NEW.checkin_code_id AND event_id=NEW.event_id) THEN RAISE(ABORT,'invalid checkin code reference') END;
+		END`,
+	} {
+		if _, err := a.db.Exec(statement); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *app) tableExists(name string) (bool, error) {
+	var count int
+	err := a.db.QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?`, name).Scan(&count)
+	return count > 0, err
+}
+
+func (a *app) foreignKeyCount(table string) (int, error) {
+	rows, err := a.db.Query(`PRAGMA foreign_key_list(` + table + `)`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	return count, rows.Err()
 }
 
 func (a *app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -147,6 +284,8 @@ func (a *app) records(w http.ResponseWriter, r *http.Request) {
 		case http.MethodGet:
 			if kind == "events" {
 				a.eventDetail(w, id)
+			} else if kind == "registrations" {
+				a.registrationDetail(w, id)
 			} else {
 				a.detail(w, kind, id)
 			}
@@ -246,12 +385,35 @@ func (a *app) archive(w http.ResponseWriter, r *http.Request, kind string, id in
 	if actor == "" {
 		actor = "system"
 	}
-	res, _ := a.db.Exec(`UPDATE records SET deleted_at=?,updated_at=CURRENT_TIMESTAMP WHERE kind=? AND id=? AND deleted_at IS NULL`, time.Now().Format(time.RFC3339), kind, id)
+	tx, err := a.db.Begin()
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_error"})
+		return
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`UPDATE records SET deleted_at=?,updated_at=CURRENT_TIMESTAMP WHERE kind=? AND id=? AND deleted_at IS NULL`, time.Now().Format(time.RFC3339), kind, id)
+	if err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		write(w, 404, resp{Code: 404, Message: "not_found"})
 		return
 	}
-	a.audit(actor, "archive", kind, int64(id), "")
+	if kind == "events" {
+		if _, err = tx.Exec(`UPDATE checkin_codes SET enabled=0 WHERE event_id=? AND enabled=1`, id); err != nil {
+			write(w, 500, resp{Code: 500, Message: "db_error"})
+			return
+		}
+	}
+	if err = auditTx(tx, actor, "archive", kind, int64(id), ""); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	if err = tx.Commit(); err != nil {
+		write(w, 500, resp{Code: 500, Message: "tx_commit_failed"})
+		return
+	}
 	write(w, 200, resp{Code: 0, Message: "archived"})
 }
 
@@ -265,39 +427,48 @@ func (a *app) eventDetail(w http.ResponseWriter, id int) {
 		return
 	}
 	data := map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": raw(p), "created_at": c, "updated_at": u}
-	data["checkin_code"] = a.currentCode(id)
+	data["checkin_code"] = a.currentCodeStatus(id)
 	var cnt int
 	_ = a.db.QueryRow(`SELECT COUNT(*) FROM checkins WHERE event_id=?`, id).Scan(&cnt)
 	data["checked_in_count"] = cnt
 	write(w, 200, resp{Code: 0, Message: "ok", Data: data})
 }
 
-// currentCode returns the enabled checkin code for an event (or nil).
-func (a *app) currentCode(eventID int) any {
+// currentCodeStatus deliberately omits the credential itself. Plain event
+// details expose operational state; code text is limited to the code resource.
+func (a *app) currentCodeStatus(eventID int) any {
+	a.refreshCodeStates(eventID)
 	var cid int
-	var code string
 	var enabled, maxUses, usedCount int
-	var exp, createdBy, createdAt string
-	err := a.db.QueryRow(`SELECT id,code,enabled,max_uses,used_count,expires_at,created_by,created_at FROM checkin_codes WHERE event_id=? AND enabled=1 ORDER BY id DESC LIMIT 1`, eventID).Scan(&cid, &code, &enabled, &maxUses, &usedCount, &exp, &createdBy, &createdAt)
+	var exp, createdAt string
+	err := a.db.QueryRow(`SELECT id,enabled,max_uses,used_count,expires_at,created_at FROM checkin_codes WHERE event_id=? ORDER BY enabled DESC,id DESC LIMIT 1`, eventID).Scan(&cid, &enabled, &maxUses, &usedCount, &exp, &createdAt)
 	if err != nil {
 		return nil
 	}
 	return map[string]any{
-		"id": cid, "code": code, "enabled": enabled == 1, "max_uses": maxUses,
-		"used_count": usedCount, "expires_at": exp, "created_by": createdBy,
+		"id": cid, "enabled": enabled == 1, "max_uses": maxUses,
+		"used_count": usedCount, "expires_at": exp,
 		"created_at": createdAt, "available": codeAvailable(enabled == 1, maxUses, usedCount, exp),
 	}
 }
 
-// listRegistrations lists registration records and augments each with its
-// checkin status and whether its event currently holds an available code.
-// Filters: event_id, pending (0/1), has_available_code (0/1).
+// listRegistrations lists registration records and augments each with its own
+// checkin and code-association state.
+// Filters: event_id, pending (0/1), has_checkin_code (0/1).
 func (a *app) listRegistrations(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+	page, size, errs := parsePagination(q.Get("page"), q.Get("size"))
+	if len(errs) > 0 {
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
 	where := "kind='registrations' AND deleted_at IS NULL"
 	args := []any{}
 	if s := q.Get("status"); s != "" {
+		if s != "active" && s != "cancelled" {
+			bad(w, "unknown status")
+			return
+		}
 		where += " AND status=?"
 		args = append(args, s)
 	}
@@ -306,31 +477,46 @@ func (a *app) listRegistrations(w http.ResponseWriter, r *http.Request) {
 		args = append(args, "%"+key+"%")
 	}
 	if eid := q.Get("event_id"); eid != "" {
-		if ei, err := strconv.Atoi(eid); err == nil && ei > 0 {
-			where += " AND json_extract(payload,'$.event_id')=?"
-			args = append(args, ei)
+		ei, err := strconv.Atoi(eid)
+		if err != nil || ei <= 0 {
+			bad(w, "event_id must be a positive integer")
+			return
 		}
+		where += " AND json_extract(payload,'$.event_id')=?"
+		args = append(args, ei)
 	}
 	if pv := q.Get("pending"); pv != "" {
 		if pv == "1" {
 			where += " AND id NOT IN (SELECT registration_id FROM checkins)"
 		} else if pv == "0" {
 			where += " AND id IN (SELECT registration_id FROM checkins)"
+		} else {
+			bad(w, "pending must be 0 or 1")
+			return
 		}
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	if hv := q.Get("has_available_code"); hv != "" {
-		sub := "json_extract(payload,'$.event_id') IN (SELECT event_id FROM checkin_codes WHERE enabled=1 AND expires_at>? AND (max_uses=0 OR used_count<max_uses))"
-		if hv == "1" {
+	hasCode := q.Get("has_checkin_code")
+	if hasCode == "" {
+		hasCode = q.Get("has_available_code") // compatibility alias, now per registration
+	}
+	if hasCode != "" {
+		sub := "id IN (SELECT registration_id FROM checkins WHERE checkin_code_id IS NOT NULL)"
+		if hasCode == "1" {
 			where += " AND " + sub
-			args = append(args, now)
-		} else if hv == "0" {
+		} else if hasCode == "0" {
 			where += " AND NOT " + sub
-			args = append(args, now)
+		} else {
+			bad(w, "has_checkin_code must be 0 or 1")
+			return
 		}
 	}
-	args = append(args, size, (page-1)*size)
-	rows, err := a.db.Query(fmt.Sprintf(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE %s ORDER BY id DESC LIMIT ? OFFSET ?`, where), args...)
+	var total int
+	if err := a.db.QueryRow(`SELECT COUNT(*) FROM records WHERE `+where, args...).Scan(&total); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
+		return
+	}
+	queryArgs := append(append([]any{}, args...), size, (page-1)*size)
+	rows, err := a.db.Query(fmt.Sprintf(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE %s ORDER BY id DESC LIMIT ? OFFSET ?`, where), queryArgs...)
 	if err != nil {
 		write(w, 500, resp{Code: 500, Message: "db_error"})
 		return
@@ -345,12 +531,34 @@ func (a *app) listRegistrations(w http.ResponseWriter, r *http.Request) {
 		var ci int
 		_ = a.db.QueryRow(`SELECT COUNT(*) FROM checkins WHERE registration_id=?`, id).Scan(&ci)
 		item["checked_in"] = ci > 0
-		var hc int
-		_ = a.db.QueryRow(`SELECT COUNT(*) FROM checkin_codes WHERE event_id=(SELECT json_extract(payload,'$.event_id') FROM records WHERE id=?) AND enabled=1 AND expires_at>? AND (max_uses=0 OR used_count<max_uses)`, id, now).Scan(&hc)
-		item["event_has_available_code"] = hc > 0
+		var heldCode sql.NullInt64
+		_ = a.db.QueryRow(`SELECT checkin_code_id FROM checkins WHERE registration_id=?`, id).Scan(&heldCode)
+		item["has_checkin_code"] = heldCode.Valid
+		item["checkin_code_id"] = nullInt(heldCode)
 		out = append(out, item)
 	}
-	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"items": out, "page": page, "size": size}})
+	write(w, 200, resp{Code: 0, Message: "ok", Data: map[string]any{"items": out, "page": page, "size": size, "total": total}})
+}
+
+func (a *app) registrationDetail(w http.ResponseWriter, id int) {
+	row := a.db.QueryRow(`SELECT id,kind,name,status,payload,created_at,updated_at FROM records WHERE kind='registrations' AND id=? AND deleted_at IS NULL`, id)
+	var k, n, s, p, c, u string
+	if err := row.Scan(&id, &k, &n, &s, &p, &c, &u); err != nil {
+		write(w, 404, resp{Code: 404, Message: "not_found"})
+		return
+	}
+	data := map[string]any{"id": id, "kind": k, "name": n, "status": s, "payload": raw(p), "created_at": c, "updated_at": u}
+	var checkinID int
+	var codeID sql.NullInt64
+	if err := a.db.QueryRow(`SELECT id,checkin_code_id FROM checkins WHERE registration_id=?`, id).Scan(&checkinID, &codeID); err == nil {
+		data["checked_in"] = true
+		data["checkin_id"] = checkinID
+	} else {
+		data["checked_in"] = false
+	}
+	data["has_checkin_code"] = codeID.Valid
+	data["checkin_code_id"] = nullInt(codeID)
+	write(w, 200, resp{Code: 0, Message: "ok", Data: data})
 }
 
 // checkinCodesRes exposes checkin codes read-only (codes are created/disabled
@@ -361,17 +569,29 @@ func (a *app) checkinCodesRes(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 	if len(parts) == 2 {
+		a.refreshCodeStates(0)
 		q := r.URL.Query()
-		page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+		page, size, errs := parsePagination(q.Get("page"), q.Get("size"))
+		if len(errs) > 0 {
+			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+			return
+		}
 		where := "1=1"
 		args := []any{}
 		if eid := q.Get("event_id"); eid != "" {
-			if ei, err := strconv.Atoi(eid); err == nil {
-				where += " AND event_id=?"
-				args = append(args, ei)
+			ei, err := strconv.Atoi(eid)
+			if err != nil || ei <= 0 {
+				bad(w, "event_id must be a positive integer")
+				return
 			}
+			where += " AND event_id=?"
+			args = append(args, ei)
 		}
 		if en := q.Get("enabled"); en != "" {
+			if en != "0" && en != "1" {
+				bad(w, "enabled must be 0 or 1")
+				return
+			}
 			where += " AND enabled=?"
 			args = append(args, boolVal(en))
 		}
@@ -390,6 +610,7 @@ func (a *app) checkinCodesRes(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 	if len(parts) == 3 {
+		a.refreshCodeStates(0)
 		id, err := strconv.Atoi(parts[2])
 		if err != nil {
 			bad(w, "id must be number")
@@ -416,20 +637,30 @@ func (a *app) checkinsRes(w http.ResponseWriter, r *http.Request, parts []string
 	}
 	if len(parts) == 2 {
 		q := r.URL.Query()
-		page, size := clamp(q.Get("page"), 1, 100), clamp(q.Get("size"), 10, 100)
+		page, size, errs := parsePagination(q.Get("page"), q.Get("size"))
+		if len(errs) > 0 {
+			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+			return
+		}
 		where := "1=1"
 		args := []any{}
 		if eid := q.Get("event_id"); eid != "" {
-			if ei, err := strconv.Atoi(eid); err == nil {
-				where += " AND event_id=?"
-				args = append(args, ei)
+			ei, err := strconv.Atoi(eid)
+			if err != nil || ei <= 0 {
+				bad(w, "event_id must be a positive integer")
+				return
 			}
+			where += " AND event_id=?"
+			args = append(args, ei)
 		}
 		if rid := q.Get("registration_id"); rid != "" {
-			if ri, err := strconv.Atoi(rid); err == nil {
-				where += " AND registration_id=?"
-				args = append(args, ri)
+			ri, err := strconv.Atoi(rid)
+			if err != nil || ri <= 0 {
+				bad(w, "registration_id must be a positive integer")
+				return
 			}
+			where += " AND registration_id=?"
+			args = append(args, ri)
 		}
 		args = append(args, size, (page-1)*size)
 		rows, err := a.db.Query(fmt.Sprintf(`SELECT id,event_id,registration_id,source,checkin_code_id,operator,created_at FROM checkins WHERE %s ORDER BY id DESC LIMIT ? OFFSET ?`, where), args...)
@@ -519,21 +750,38 @@ func (a *app) actionStub(w http.ResponseWriter, in map[string]any, name string) 
 // An event may hold at most one enabled code at a time.
 func (a *app) actionGenerateCode(w http.ResponseWriter, in map[string]any) {
 	actor := value(in["actor"], "")
-	eventID := int64(num(in["event_id"]))
-	if actor == "" || eventID == 0 {
-		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor and event_id are required"}})
+	eventID, eventErr := jsonIntField(in, "event_id", true, 1, 0)
+	if actor == "" || eventErr != "" {
+		errs := []string{}
+		if actor == "" {
+			errs = append(errs, "actor is required")
+		}
+		if eventErr != "" {
+			errs = append(errs, eventErr)
+		}
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
 		return
 	}
-	ttl := num(in["ttl_minutes"])
-	if ttl <= 0 {
+	ttl := int64(defaultTTL)
+	if _, present := in["ttl_minutes"]; present {
+		var ttlErr string
+		ttl, ttlErr = jsonIntField(in, "ttl_minutes", true, 1, maxTTL)
+		if ttlErr != "" {
+			bad(w, ttlErr)
+			return
+		}
+	}
+	maxUses := int64(0)
+	if _, present := in["max_uses"]; present {
+		var usesErr string
+		maxUses, usesErr = jsonIntField(in, "max_uses", true, 0, 0)
+		if usesErr != "" {
+			bad(w, usesErr)
+			return
+		}
+	}
+	if ttl == 0 {
 		ttl = defaultTTL
-	}
-	if ttl > maxTTL {
-		ttl = maxTTL
-	}
-	maxUses := num(in["max_uses"])
-	if maxUses < 0 {
-		maxUses = 0
 	}
 
 	tx, err := a.db.Begin()
@@ -543,13 +791,23 @@ func (a *app) actionGenerateCode(w http.ResponseWriter, in map[string]any) {
 	}
 	defer tx.Rollback()
 
+	var eventStatus string
 	var archived sql.NullString
-	if err := tx.QueryRow(`SELECT deleted_at FROM records WHERE kind='events' AND id=?`, eventID).Scan(&archived); err != nil {
+	if err := tx.QueryRow(`SELECT status,deleted_at FROM records WHERE kind='events' AND id=?`, eventID).Scan(&eventStatus, &archived); err != nil {
 		write(w, 404, resp{Code: 404, Message: "event_not_found"})
 		return
 	}
 	if archived.Valid {
 		write(w, 409, resp{Code: 409, Message: "event_archived"})
+		return
+	}
+	if eventStatus != "active" {
+		write(w, 409, resp{Code: 409, Message: "event_inactive"})
+		return
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if _, err := tx.Exec(`UPDATE checkin_codes SET enabled=0 WHERE event_id=? AND enabled=1 AND (expires_at<=? OR (max_uses>0 AND used_count>=max_uses))`, eventID, now); err != nil {
+		write(w, 500, resp{Code: 500, Message: "db_error"})
 		return
 	}
 	var existing int
@@ -559,7 +817,6 @@ func (a *app) actionGenerateCode(w http.ResponseWriter, in map[string]any) {
 		return
 	}
 
-	now := time.Now().UTC().Format(time.RFC3339)
 	expiresAt := time.Now().UTC().Add(time.Duration(ttl) * time.Minute).Format(time.RFC3339)
 	var codeID int64
 	var code string
@@ -603,8 +860,19 @@ func (a *app) actionDisableCode(w http.ResponseWriter, in map[string]any) {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor is required"}})
 		return
 	}
-	codeID := int64(num(in["code_id"]))
-	eventID := int64(num(in["event_id"]))
+	codeID, codeErr := jsonIntField(in, "code_id", false, 1, 0)
+	eventID, eventErr := jsonIntField(in, "event_id", false, 1, 0)
+	if codeErr != "" || eventErr != "" {
+		errs := []string{}
+		if codeErr != "" {
+			errs = append(errs, codeErr)
+		}
+		if eventErr != "" {
+			errs = append(errs, eventErr)
+		}
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
 	if codeID == 0 && eventID == 0 {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"code_id or event_id is required"}})
 		return
@@ -642,19 +910,51 @@ func (a *app) actionDisableCode(w http.ResponseWriter, in map[string]any) {
 	write(w, 200, resp{Code: 0, Message: "disabled", Data: map[string]any{"id": id, "enabled": false}})
 }
 
-// actionCheckin checks a registration in by registration id or by
-// checkin_code + identifying fields (resident_id, and/or name/phone) that
-// uniquely locate the registration within the code's event.
+// actionCheckin always targets one formal registration. registration_id is the
+// canonical parameter and target_id remains accepted for older clients. A code,
+// when supplied, is validated as a credential for that registration's event.
 func (a *app) actionCheckin(w http.ResponseWriter, in map[string]any) {
 	actor := value(in["actor"], "")
 	if actor == "" {
 		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"actor is required"}})
 		return
 	}
-	regID := int64(num(in["registration_id"]))
-	code := value(in["checkin_code"], "")
-	if regID == 0 && code == "" {
-		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"registration_id or checkin_code is required"}})
+	regID, regErr := jsonIntField(in, "registration_id", false, 1, 0)
+	targetID, targetErr := jsonIntField(in, "target_id", false, 1, 0)
+	if regErr != "" || targetErr != "" {
+		errs := []string{}
+		if regErr != "" {
+			errs = append(errs, regErr)
+		}
+		if targetErr != "" {
+			errs = append(errs, targetErr)
+		}
+		write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: errs})
+		return
+	}
+	if regID > 0 && targetID > 0 && regID != targetID {
+		bad(w, "registration_id and target_id must identify the same registration")
+		return
+	}
+	if regID == 0 {
+		regID = targetID
+	}
+	if regID == 0 {
+		bad(w, "registration_id is required")
+		return
+	}
+	code := ""
+	if rawCode, present := in["checkin_code"]; present {
+		var ok bool
+		code, ok = rawCode.(string)
+		code = strings.TrimSpace(code)
+		if !ok || code == "" {
+			bad(w, "checkin_code must be a non-empty string")
+			return
+		}
+	}
+	if code != "" && len(code) != codeLen {
+		bad(w, fmt.Sprintf("checkin_code must be %d characters", codeLen))
 		return
 	}
 
@@ -665,22 +965,51 @@ func (a *app) actionCheckin(w http.ResponseWriter, in map[string]any) {
 	}
 	defer tx.Rollback()
 
-	var eventID int64
-	var source, note string
-	var codeID sql.NullInt64
+	var eventID sql.NullInt64
+	var eventIDType sql.NullString
+	var registrationStatus string
+	err = tx.QueryRow(`SELECT status,json_type(payload,'$.event_id'),json_extract(payload,'$.event_id') FROM records WHERE kind='registrations' AND id=? AND deleted_at IS NULL`, regID).Scan(&registrationStatus, &eventIDType, &eventID)
+	if err == sql.ErrNoRows {
+		write(w, 404, resp{Code: 404, Message: "registration_not_found"})
+		return
+	}
+	if err != nil {
+		write(w, 409, resp{Code: 409, Message: "registration_invalid_event"})
+		return
+	}
+	if registrationStatus != "active" {
+		write(w, 409, resp{Code: 409, Message: "registration_inactive"})
+		return
+	}
+	if !eventIDType.Valid || eventIDType.String != "integer" || !eventID.Valid || eventID.Int64 <= 0 {
+		write(w, 409, resp{Code: 409, Message: "registration_invalid_event"})
+		return
+	}
+	var eventStatus string
+	var archived sql.NullString
+	if err := tx.QueryRow(`SELECT status,deleted_at FROM records WHERE kind='events' AND id=?`, eventID.Int64).Scan(&eventStatus, &archived); err != nil {
+		write(w, 409, resp{Code: 409, Message: "registration_invalid_event"})
+		return
+	}
+	if archived.Valid {
+		write(w, 409, resp{Code: 409, Message: "event_archived"})
+		return
+	}
+	if eventStatus != "active" {
+		write(w, 409, resp{Code: 409, Message: "event_inactive"})
+		return
+	}
 
-	if regID != 0 {
-		// Mode A: by formal registration record id.
-		var ev sql.NullInt64
-		if err := tx.QueryRow(`SELECT json_extract(payload,'$.event_id') FROM records WHERE kind='registrations' AND id=? AND deleted_at IS NULL`, regID).Scan(&ev); err != nil {
-			write(w, 404, resp{Code: 404, Message: "registration_not_found"})
-			return
-		}
-		eventID = ev.Int64
-		source = "registration_id"
-		note = "source=registration_id"
-	} else {
-		// Mode B: by checkin code + identifying fields.
+	var dup int
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM checkins WHERE registration_id=?`, regID).Scan(&dup)
+	if dup > 0 {
+		write(w, 409, resp{Code: 409, Message: "already_checked_in"})
+		return
+	}
+
+	source, note := "registration_id", "source=registration_id"
+	var codeID sql.NullInt64
+	if code != "" {
 		var cid, eid int64
 		var enabled, mx, uc int
 		var exp string
@@ -688,58 +1017,38 @@ func (a *app) actionCheckin(w http.ResponseWriter, in map[string]any) {
 			write(w, 404, resp{Code: 404, Message: "code_not_found"})
 			return
 		}
-		if enabled == 0 {
-			write(w, 409, resp{Code: 409, Message: "code_disabled"})
+		if eid != eventID.Int64 {
+			write(w, 409, resp{Code: 409, Message: "code_event_mismatch"})
 			return
 		}
-		if t, e := time.Parse(time.RFC3339, exp); e == nil && !time.Now().UTC().Before(t) {
+		if t, e := time.Parse(time.RFC3339, exp); e != nil || !time.Now().UTC().Before(t) {
+			if _, err := tx.Exec(`UPDATE checkin_codes SET enabled=0 WHERE id=?`, cid); err != nil {
+				write(w, 500, resp{Code: 500, Message: "db_error"})
+				return
+			}
+			if err := tx.Commit(); err != nil {
+				write(w, 500, resp{Code: 500, Message: "tx_commit_failed"})
+				return
+			}
 			write(w, 409, resp{Code: 409, Message: "code_expired"})
 			return
 		}
 		if mx > 0 && uc >= mx {
+			if _, err := tx.Exec(`UPDATE checkin_codes SET enabled=0 WHERE id=?`, cid); err != nil {
+				write(w, 500, resp{Code: 500, Message: "db_error"})
+				return
+			}
+			if err := tx.Commit(); err != nil {
+				write(w, 500, resp{Code: 500, Message: "tx_commit_failed"})
+				return
+			}
 			write(w, 409, resp{Code: 409, Message: "code_exhausted"})
 			return
 		}
-		conds := []string{`kind='registrations'`, `deleted_at IS NULL`, `json_extract(payload,'$.event_id')=?`}
-		args := []any{eid}
-		if rid := num(in["resident_id"]); rid > 0 {
-			conds = append(conds, `json_extract(payload,'$.resident_id')=?`)
-			args = append(args, rid)
-		}
-		if nm := value(in["name"], ""); nm != "" {
-			conds = append(conds, `json_extract(payload,'$.name')=?`)
-			args = append(args, nm)
-		}
-		if ph := value(in["phone"], ""); ph != "" {
-			conds = append(conds, `json_extract(payload,'$.phone')=?`)
-			args = append(args, ph)
-		}
-		if len(conds) == 3 {
-			write(w, 400, resp{Code: 400, Message: "validation_failed", Errors: []string{"identifying fields (resident_id, or name/phone) required"}})
+		if enabled == 0 {
+			write(w, 409, resp{Code: 409, Message: "code_disabled"})
 			return
 		}
-		rows, err := tx.Query(`SELECT id FROM records WHERE `+strings.Join(conds, " AND ")+` LIMIT 2`, args...)
-		if err != nil {
-			write(w, 500, resp{Code: 500, Message: "db_error"})
-			return
-		}
-		var ids []int64
-		for rows.Next() {
-			var x int64
-			_ = rows.Scan(&x)
-			ids = append(ids, x)
-		}
-		rows.Close()
-		if len(ids) == 0 {
-			write(w, 404, resp{Code: 404, Message: "registration_not_found"})
-			return
-		}
-		if len(ids) > 1 {
-			write(w, 409, resp{Code: 409, Message: "registration_not_unique"})
-			return
-		}
-		regID = ids[0]
-		eventID = eid
 		codeID = sql.NullInt64{Int64: cid, Valid: true}
 		source = "code"
 		note = "source=code"
@@ -747,22 +1056,20 @@ func (a *app) actionCheckin(w http.ResponseWriter, in map[string]any) {
 			write(w, 500, resp{Code: 500, Message: "db_error"})
 			return
 		}
+		if mx > 0 && uc+1 >= mx {
+			if _, err := tx.Exec(`UPDATE checkin_codes SET enabled=0 WHERE id=?`, cid); err != nil {
+				write(w, 500, resp{Code: 500, Message: "db_error"})
+				return
+			}
+		}
 		if err := auditTx(tx, actor, "use_checkin_code", "checkin_codes", cid, ""); err != nil {
 			write(w, 500, resp{Code: 500, Message: "db_error"})
 			return
 		}
 	}
 
-	// One checkin per registration: explicit check first, unique index as the
-	// concurrency backstop. Both paths return the same unified error.
-	var dup int
-	_ = tx.QueryRow(`SELECT COUNT(*) FROM checkins WHERE registration_id=?`, regID).Scan(&dup)
-	if dup > 0 {
-		write(w, 409, resp{Code: 409, Message: "already_checked_in"})
-		return
-	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := tx.Exec(`INSERT INTO checkins(event_id,registration_id,source,checkin_code_id,operator,created_at) VALUES(?,?,?,?,?,?)`, eventID, regID, source, codeID, actor, now)
+	res, err := tx.Exec(`INSERT INTO checkins(event_id,registration_id,source,checkin_code_id,operator,created_at) VALUES(?,?,?,?,?,?)`, eventID.Int64, regID, source, codeID, actor, now)
 	if err != nil {
 		if isUniqueViolation(err) {
 			write(w, 409, resp{Code: 409, Message: "already_checked_in"})
@@ -781,7 +1088,7 @@ func (a *app) actionCheckin(w http.ResponseWriter, in map[string]any) {
 		return
 	}
 	write(w, 200, resp{Code: 0, Message: "checked_in", Data: map[string]any{
-		"id": cid, "event_id": eventID, "registration_id": regID, "source": source,
+		"id": cid, "event_id": eventID.Int64, "registration_id": regID, "source": source,
 		"checkin_code_id": nullInt(codeID), "operator": actor, "created_at": now,
 	}})
 }
@@ -848,6 +1155,52 @@ func clamp(s string, d, max int) int {
 	}
 	return n
 }
+
+func parsePagination(pageRaw, sizeRaw string) (int, int, []string) {
+	page, size := 1, 10
+	errs := []string{}
+	if pageRaw != "" {
+		v, err := strconv.Atoi(pageRaw)
+		if err != nil || v <= 0 {
+			errs = append(errs, "page must be a positive integer")
+		} else {
+			page = v
+		}
+	}
+	if sizeRaw != "" {
+		v, err := strconv.Atoi(sizeRaw)
+		if err != nil || v <= 0 || v > 100 {
+			errs = append(errs, "size must be an integer between 1 and 100")
+		} else {
+			size = v
+		}
+	}
+	return page, size, errs
+}
+
+// jsonIntField distinguishes a missing optional field from a present value of
+// the wrong JSON type, and rejects fractional/overflowing numbers.
+func jsonIntField(in map[string]any, name string, required bool, min, max int) (int64, string) {
+	raw, present := in[name]
+	if !present {
+		if required {
+			return 0, name + " is required"
+		}
+		return 0, ""
+	}
+	f, ok := raw.(float64)
+	if !ok || math.IsNaN(f) || math.IsInf(f, 0) || f != math.Trunc(f) || f > math.MaxInt64 || f < math.MinInt64 {
+		return 0, name + " must be an integer"
+	}
+	v := int64(f)
+	if v < int64(min) {
+		return 0, fmt.Sprintf("%s must be at least %d", name, min)
+	}
+	if max > 0 && v > int64(max) {
+		return 0, fmt.Sprintf("%s must be at most %d", name, max)
+	}
+	return v, ""
+}
 func value(v any, d string) string {
 	if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
 		return strings.TrimSpace(s)
@@ -895,13 +1248,22 @@ func codeAvailable(enabled bool, maxUses, usedCount int, expiresAt string) bool 
 	if !enabled {
 		return false
 	}
-	if t, e := time.Parse(time.RFC3339, expiresAt); e == nil && !time.Now().UTC().Before(t) {
+	if t, e := time.Parse(time.RFC3339, expiresAt); e != nil || !time.Now().UTC().Before(t) {
 		return false
 	}
 	if maxUses > 0 && usedCount >= maxUses {
 		return false
 	}
 	return true
+}
+
+func (a *app) refreshCodeStates(eventID int) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	if eventID > 0 {
+		_, _ = a.db.Exec(`UPDATE checkin_codes SET enabled=0 WHERE event_id=? AND enabled=1 AND (expires_at<=? OR (max_uses>0 AND used_count>=max_uses))`, eventID, now)
+		return
+	}
+	_, _ = a.db.Exec(`UPDATE checkin_codes SET enabled=0 WHERE enabled=1 AND (expires_at<=? OR (max_uses>0 AND used_count>=max_uses))`, now)
 }
 
 // genCode returns a random short code. The alphabet has 32 symbols and 256 is a
